@@ -92,3 +92,38 @@ Haru repo.
 Host checks for the LM are the Qwen3.5-4B ones (cos >= 0.999 per row). The audio
 kernels need their own CRUN checks against `haru/haru/models/vibevoice_codec.py`
 and `meanflow_head.py` (per-frame latent / audio cos >= 0.999).
+
+## MXFP8 backbone (2026-12-13)
+
+Status: the full path is built and validated on the board. `kernels_mx8/` is the delivered
+kernel set: the MXFP8 prefill256 (`cad0db3d6`), the MXFP8 `group16` decode (`7913a0599`,
+build check `out cos 1.000000`, K cache 0.999988, GDN state 0.999829), the MXFP8 output head and
+a generated `manifest.json` (`convert: mxfp8`, no `p4` pack; the adapter fills `*_scale2` with 1
+and `_zeropoint_` with 0).
+
+MXFP4 is unusable for the Haru decoder path even though the text logits survive: on the golden
+`train01` trace the hidden cos is 0.579 (MXFP4) vs 0.982 (MXFP8) and the MeanFlow+codec audio is
+garbage vs cos 0.998. Build the body (prefill and decode group) in MXFP8.
+
+Build (the group, from `models/haru` with the 791 DSL):
+
+```sh
+MODEL=$PWD/hf_text PYTHONPATH=/path/to/npu-codebase-791/axnn:$PWD/src \
+KVL=cell BC=256 CORES=4 WFMT=mx8 BLOCK=1 BANKS=1 KSTRIDE=1 KVX=1 DEC_SPLIT=1 \
+LMAX=16384 STEPS=1 G=16 KPFX=qwen35_4b DUMP=$PWD/src/build_mx8 \
+  python src/q35_group.py $PWD/kernels_mx8/group
+```
+
+The prefill (`prefill/build.py`, `WFMT4=0`, `MODEL=hf_text` with a `text_config` config.json
+and the HF `model.safetensors` symlinked).
+
+**State pool order**: `prefill/build.py` used to stack the delta-net state pool block-major
+(`3b+p`). The release prefill (`check.py`) and the adapter's `ord[]` use phase-major (`p*8+b`).
+The compiled kernel is internally consistent either way (the prompt hidden is fine), but the
+prefill -> decode-group handoff then reads the wrong recurrent state and the first frames
+collapse (hidden cos ~0.06, then ~0.8). `build.py` is fixed to phase-major; rebuild the prefill
+after touching it.
+
+`hf_text` is a small directory with the text `config.json` (from `cfg/`) and
+`model.safetensors` symlinked to the Haru checkpoint; `q35_step.Weights` was extended to accept
+the Haru `lm.` key prefix.
