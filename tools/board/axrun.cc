@@ -15,8 +15,8 @@ static AX_ENGINE_IO_BUFFER_T alloc(AX_U32 size) {
     AX_ENGINE_IO_BUFFER_T b;
     memset(&b, 0, sizeof(b));
     static const bool nc = getenv("AXRUN_NC") != nullptr;  // non-cached IO buffers (runtime cache maintenance cost)
-    if ((nc ? AX_SYS_MemAlloc((AX_U64 *) &b.phyAddr, &b.pVirAddr, size, 4096, (const AX_S8 *) "axrun")
-            : AX_SYS_MemAllocCached((AX_U64 *) &b.phyAddr, &b.pVirAddr, size, 4096, (const AX_S8 *) "axrun")) != 0) {
+    if ((nc ? AX_SYS_MemAlloc((AX_U64 *) &b.phyAddr, &b.pVirAddr, size, 128, (const AX_S8 *) "axrun")
+            : AX_SYS_MemAllocCached((AX_U64 *) &b.phyAddr, &b.pVirAddr, size, 128, (const AX_S8 *) "axrun")) != 0) {
         fprintf(stderr, "axrun: CMM alloc of %u bytes failed\n", size);
         exit(1);
     }
@@ -35,7 +35,7 @@ int main(int argc, char ** argv) {
     AX_SYS_Init();
     AX_ENGINE_NPU_ATTR_T attr;
     memset(&attr, 0, sizeof(attr));
-    attr.eHardMode = AX_ENGINE_VIRTUAL_NPU_DISABLE;
+    attr.eHardMode = getenv("AXRUN_VNPU") ? AX_ENGINE_VIRTUAL_NPU_ENABLE : AX_ENGINE_VIRTUAL_NPU_DISABLE;
     AX_ENGINE_Init(&attr);
     FILE * f = fopen(argv[1], "rb");
     if (!f) {
@@ -52,13 +52,21 @@ int main(int argc, char ** argv) {
     fclose(f);
     AX_ENGINE_HANDLE h;
     AX_ENGINE_IO_INFO_T * info;
-    if (AX_ENGINE_CreateHandle(&h, model.data(), n) != 0 || AX_ENGINE_CreateContext(h) != 0 ||
-        AX_ENGINE_GetIOInfo(h, &info) != 0) {
-        fprintf(stderr, "axrun: cannot load %s\n", argv[1]);
-        return 1;
-    }
+    fprintf(stderr, "axrun: CreateHandle (%ld bytes)...\n", n); fflush(stderr);
+    int rc = AX_ENGINE_CreateHandle(&h, model.data(), n);
+    fprintf(stderr, "axrun: CreateHandle rc=0x%x\n", rc); fflush(stderr);
+    if (rc) { fprintf(stderr, "axrun: cannot load %s\n", argv[1]); return 1; }
+    rc = AX_ENGINE_CreateContext(h);
+    fprintf(stderr, "axrun: CreateContext rc=0x%x\n", rc); fflush(stderr);
+    if (rc) return 1;
+    AX_ENGINE_CMM_INFO_T cmm;
+    if (AX_ENGINE_GetCMMUsage(h, &cmm) == 0) { fprintf(stderr, "axrun: CMM usage %u bytes\n", cmm.nCMMSize); fflush(stderr); }
+    rc = AX_ENGINE_GetIOInfo(h, &info);
+    fprintf(stderr, "axrun: GetIOInfo rc=0x%x in=%u out=%u\n", rc, info ? info->nInputSize : 0, info ? info->nOutputSize : 0); fflush(stderr);
+    if (rc) return 1;
     std::vector<AX_ENGINE_IO_BUFFER_T> in(info->nInputSize), out(info->nOutputSize);
     for (AX_U32 i = 0; i < info->nInputSize; ++i) {
+        fprintf(stderr, "axrun: in[%u] %s nSize=%u dtype=%d\n", i, info->pInputs[i].pName, info->pInputs[i].nSize, (int)info->pInputs[i].eDataType); fflush(stderr);
         in[i]           = alloc(info->pInputs[i].nSize);
         std::string p   = dir + "/" + info->pInputs[i].pName + ".bin";
         FILE *      fi  = fopen(p.c_str(), "rb");
@@ -97,13 +105,16 @@ int main(int argc, char ** argv) {
         out[i] = alloc(info->pOutputs[i].nSize);
         AX_SYS_MflushCache(out[i].phyAddr, out[i].pVirAddr, out[i].nSize);
     }
+    fprintf(stderr, "axrun: inputs done\n"); fflush(stderr);
     AX_ENGINE_IO_T io;
     memset(&io, 0, sizeof(io));
     io.pInputs     = in.data();
     io.nInputSize  = info->nInputSize;
     io.pOutputs    = out.data();
     io.nOutputSize = info->nOutputSize;
+    fprintf(stderr, "axrun: RunSync...\n"); fflush(stderr);
     int ret = AX_ENGINE_RunSync(h, &io);
+    fprintf(stderr, "axrun: RunSync rc=0x%x\n", ret); fflush(stderr);
     if (ret != 0) {
         fprintf(stderr, "axrun: RunSync failed 0x%x\n", ret);
         return 1;

@@ -1,0 +1,8 @@
+src/out_q35_group/
+src/out_q35_layer_mc/
+src/build_mx8/
+src/build_mx8b/
+prefill/build_mx8b/
+prefill/cache/
+prefill/output/
+hf_text/model.safetensors
