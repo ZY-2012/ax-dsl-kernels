@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/data/junda/work/ax-dsl-kernels/tools/manifest")
+HERE = Path(__file__).resolve().parent
+KDIR = Path(os.environ.get("MOSS_KDIR", str(HERE / "kernels")))
+sys.path.insert(0, str(HERE.parents[1] / "tools/manifest"))
 import onnx  # noqa: E402
 import mkmanifest  # noqa: E402
 from onnx_io import entry  # noqa: E402
-
-HERE = Path(__file__).resolve().parent
-KDIR = HERE / "kernels"
 
 FILES = {
     "audio.enc": "moss_td_audio_enc_bf16_npu4.axmodel",
@@ -31,7 +31,7 @@ def io_of(path: Path):
 
 
 def main():
-    ref = json.loads(Path("/data/junda/work/ax-dsl-kernels/models/qwen3_asr/qwen3_asr_0.6b.manifest.json").read_text())
+    ref = json.loads((HERE.parents[1] / "models/qwen3_asr/qwen3_asr_0.6b.manifest.json").read_text())
     man = {
         "format": 1,
         "model": "moss_td",

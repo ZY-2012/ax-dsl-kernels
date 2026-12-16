@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import json
+import os
 
 import numpy as np
 import torch
@@ -31,7 +32,7 @@ from sgl_kernel_axera.models.weights import block_arguments, block_layer, block_
 PREFILL_ROWS = 256
 CTX = 16384
 MX_BLOCK = 32
-DEFAULT_CONFIG = Path("/data/junda/hf/MOSS-Transcribe-Diarize/config.json")
+DEFAULT_CONFIG = Path(os.environ.get("MOSS_HF_DIR", "/data/junda/hf/MOSS-Transcribe-Diarize")) / "config.json"
 
 
 @dataclass(frozen=True)
