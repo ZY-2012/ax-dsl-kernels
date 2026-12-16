@@ -152,3 +152,23 @@ LMAX=16384 STEPS=1 G=16 FIRST=0 KPFX=qwen35_4b DUMP=/tmp/grp_bf16 \
 The prefill is built with the patched sgl kernels (`w_pre`, BF16 MLP/attention scale-less paths)
 in `npu-codebase-cad`; the adapter uses `gdn_bank` BF16 banks and `GGML_AXERA_PREFILL_ONLY=1`
 for bring-up. The manifest is generated from the BF16 prefill/group IO with the MX8 head entry.
+
+
+## BF16 audio modules (2026-12-17)
+
+New single-core BF16 ax-dsl kernels for the Haru audio feedback path (meanflow and the two
+AudioProjectors), replacing the Pulsar2 U16/S8 audio models which limited closed-loop accuracy:
+
+- `audio/meanflow_bf16.py`: MeanFlow head (cond/latent projections, 4 adaLN FFN layers, final proj)
+  with all weights as runtime BF16 inputs; `audio/gen_meanflow_pack.py` converts the original
+  `head_weights.npz` / HF weights into `<input_name>.bin` pack files plus the precomputed scalar
+  embedding (`scalar.f32`). Board latent cos 0.999948 vs host (previous U16/S8: 0.9909), 10.9 ms/frame.
+- `audio/projector_bf16.py`: generic AudioProjector (fc1 64->2560 + bias, RMSNorm 1e-6, fc2 2560->2560
+  + bias); `audio/gen_projector_pack.py` extracts `user_audio_proj` / `model_audio_proj` from
+  `haru-aux-bf16.gguf`. Board cos 0.999999 (previous model projector 0.999858), 0.57 ms/frame.
+- `src/q35_group_bf16.py`: added `COMPILE_ONLY=1` compile-only path (skips CRUN simulation) and
+  the Qwen3_5RMSNorm FP32-square/weight-multiply rounding variant (compiled kernel unchanged in md5).
+
+Packs are loaded once by `tools/haru/haru-session.cpp --mf-pack/--up-pack/--mp-pack`; dynamic inputs
+(hidden/noise/latent) are excluded from pack loading and flushed per call. The pack loader also
+performs one warm-up call (first NPU call after load can be incomplete).

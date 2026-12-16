@@ -29,7 +29,7 @@ from loguru import logger
 
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
-from axnn.dsl.kernels.utils import rmsnorm, silu_gate, silu_mul, sigmoid_mul
+from axnn.dsl.kernels.utils import silu_gate, silu_mul, sigmoid_mul
 from axnn.dsl.kernels.utils.causal_conv import stateful_runtime_causal_depthwise_conv1d_silu
 from axnn.dsl.kernels.utils.rope import rope
 from axnn.dsl.kernels.qwen_gdn_utils import gdn_gate, gdn_recurrent_step, l2norm_lastdim
@@ -42,6 +42,21 @@ G = int(os.environ.get("G", 16))
 FIRST = int(os.environ.get("FIRST", 0))
 KINDS = ["gdn" if q.LAYERS[FIRST + j] == "linear_attention" else "attn" for j in range(G)]
 CORES, H, EPS = L.CORES, L.H, L.EPS
+
+
+def rmsnorm(x, weight, eps=EPS, r=None):
+    """Qwen3_5RMSNorm: FP32 squares/reduction, normalized kept in FP32 through the weight
+    multiply, then cast to BF16 (matches transformers' Qwen3_5RMSNorm)."""
+    squared = ax.dsl.mul(x, x, output_dtype=ax.fp32)
+    square_sum = ax.dsl.sum(squared, dim=-1, keepdim=True, output_dtype=ax.fp32)
+    hidden = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=x.shape[-1])
+    square_mean = ax.dsl.div(square_sum, hidden)
+    epsilon = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=eps)
+    denominator = ax.dsl.sqrt(ax.dsl.add(square_mean, epsilon), output_dtype=ax.fp32)
+    normalized = ax.dsl.div(x, denominator, output_dtype=ax.fp32)
+    if r is None:
+        return ax.dsl.mul(normalized, weight, output_dtype=ax.bf16)
+    return ax.dsl.mul(normalized, weight, r=r)
 
 # the layer weights read from the BF16 prefill banks: kind -> member -> bank name (without b<phase>_)
 BANK_OF = {
@@ -399,6 +414,22 @@ def main():
             numel = int(np.prod(shape))
             f.write(f"{key} {p} {off} {numel * es[p]}\n")
 
+    if os.environ.get("COMPILE_ONLY") == "1":
+        cs, sn = L.rope_rows(0)
+        x0 = torch.zeros((1, 1, H), dtype=torch.bfloat16)
+        o = torch.zeros((1, 1, H), dtype=torch.bfloat16)
+        case = dict(pk, **bank_t, x=x0, out=o, cs=torch.cat([cs, sn]),
+                    pn=torch.tensor([0, 1, 0], dtype=torch.int32), mask=L.mask_rows(0))
+        names_iter = iter(outs)
+        for j in range(len(KINDS)):
+            for t_ in gio[j]:
+                case[next(names_iter)] = t_
+        os.chdir(f"{build}/grp")
+        ax.init(chip_num=1, core_num=CORES)
+        path = kg[CORES].compile(*[case[n] for n in L.order(fn)])
+        shutil.copy(path, dst)
+        logger.info(f"wrote {dst} ({os.path.getsize(dst)} bytes) compile-only, layout written")
+        return
     worst = 1.0
     for step in range(L.STEPS):
         x0 = L.tokens(W, step)
