@@ -172,3 +172,18 @@ AudioProjectors), replacing the Pulsar2 U16/S8 audio models which limited closed
 Packs are loaded once by `tools/haru/haru-session.cpp --mf-pack/--up-pack/--mp-pack`; dynamic inputs
 (hidden/noise/latent) are excluded from pack loading and flushed per call. The pack loader also
 performs one warm-up call (first NPU call after load can be incomplete).
+
+
+## BF16 VibeVoice decoder (2026-12-17)
+
+`audio/decoder_bf16.py` + `audio/gen_decoder_pack.py` implement the Haru VibeVoice decoder as seven
+staged single-core BF16 ax-dsl kernels (stage0 stem+8 blocks @2048; stages1-5 up+3 blocks @1024/512/256/128/64;
+stage6 up+3 blocks @32 + head conv 32->1). Weights are runtime BF16 packs generated from the original
+HF `model.safetensors`; states are flat BF16 time-major buffers owned by the runner.
+
+Single-frame board golden: PCM cos 0.999858 / SNR 35.41 dB. Streaming vs host trace decoder PCM:
+- daily02 (66 frames): cos 0.999936 / SNR 38.89 dB, min frame 0.999647
+- daily06 (66 frames): cos 0.999957 / SNR 40.69 dB, min frame 0.998057
+- tr_01_t03 (72 frames): cos 0.999940 / SNR 39.21 dB, min frame 0.998978
+Single-frame latency ~14.6 ms (stage0 8.8 ms, stages1-6 <1 ms each) on one core.
+`tools/haru/haru-session.cpp --dec-models <dir> --dec-pack <pack_root>` selects this decoder.
