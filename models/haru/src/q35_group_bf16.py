@@ -32,7 +32,7 @@ from axnn.dsl import parallel as axd
 from axnn.dsl.kernels.utils import silu_gate, silu_mul, sigmoid_mul
 from axnn.dsl.kernels.utils.causal_conv import stateful_runtime_causal_depthwise_conv1d_silu
 from axnn.dsl.kernels.utils.rope import rope
-from axnn.dsl.kernels.qwen_gdn_utils import gdn_gate, gdn_recurrent_step, l2norm_lastdim
+from axnn.dsl.kernels.qwen_gdn_utils import gdn_gate, l2norm_lastdim
 import board_io
 import q35_layer_mc as L
 import q35_step as q
@@ -57,6 +57,74 @@ def rmsnorm(x, weight, eps=EPS, r=None):
     if r is None:
         return ax.dsl.mul(normalized, weight, output_dtype=ax.bf16)
     return ax.dsl.mul(normalized, weight, r=r)
+
+
+def rmsnorm_gated(x, weight, eps=EPS):
+    """Qwen3_5RMSNormGated: normalized value rounded to BF16 BEFORE the weight multiply, then
+    the caller applies the SiLU gate (host behavior in Qwen3_5RMSNormGated.forward)."""
+    xf = ax.dsl.cast(x, dtype=ax.fp32)
+    squared = ax.dsl.mul(xf, xf, output_dtype=ax.fp32)
+    square_sum = ax.dsl.sum(squared, dim=-1, keepdim=True, output_dtype=ax.fp32)
+    hidden = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=x.shape[-1])
+    square_mean = ax.dsl.div(square_sum, hidden)
+    epsilon = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=eps)
+    denominator = ax.dsl.sqrt(ax.dsl.add(square_mean, epsilon), output_dtype=ax.fp32)
+    normalized = ax.dsl.div(xf, denominator, output_dtype=ax.fp32)
+    norm_bf = ax.dsl.cast(normalized, dtype=ax.bf16)
+    return ax.dsl.mul(norm_bf, weight, output_dtype=ax.bf16)
+
+
+def conv_silu_host(projected, weight, state_in, state_out, conv_size, name_prefix):
+    """Causal depthwise conv1d with FP32 accumulation (host bf16 Conv1d accumulates in FP32),
+    then BF16 output and SiLU, keeping the runtime checkpoint tap layout of q35_step."""
+    batch, seq_len, channels = projected.shape
+    state_len = conv_size - 1
+    conv_input = ax.dsl.concat(ax.dsl.load(state_in), projected, dim=1)
+    ax.dsl.store(conv_input[:, seq_len : seq_len + state_len, :], r=state_out)
+    acc = None
+    for window_offset in range(conv_size):
+        source = conv_input[:, window_offset : window_offset + seq_len, :]
+        checkpoint_offset = conv_size - 1 - window_offset
+        tap = ax.dsl.load(weight[:, checkpoint_offset : checkpoint_offset + 1]).reshape(1, 1, channels)
+        product = ax.dsl.mul(source, tap, output_dtype=ax.fp32)
+        acc = product if acc is None else ax.dsl.add(acc, product, output_dtype=ax.fp32)
+    conv_bf = ax.dsl.cast(acc, dtype=ax.bf16)
+    return ax.dsl.silu(conv_bf, output_dtype=ax.bf16)
+
+
+def l2norm_host(x, eps=1e-6):
+    """Match transformers l2norm on BF16 tensors: BF16 square, FP32-accumulated sum rounded BF16,
+    BF16 eps add / rsqrt, then BF16 multiply."""
+    sq = ax.dsl.mul(x, x, output_dtype=ax.bf16)
+    sq_sum_f = ax.dsl.sum(ax.dsl.cast(sq, dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32)
+    sq_sum = ax.dsl.cast(sq_sum_f, dtype=ax.bf16)
+    eps_bf = ax.dsl.cast(ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=eps), dtype=ax.bf16)
+    total = ax.dsl.add(sq_sum, eps_bf, output_dtype=ax.bf16)
+    root = ax.dsl.sqrt(ax.dsl.cast(total, dtype=ax.fp32), output_dtype=ax.fp32)
+    one = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=1.0)
+    inv = ax.dsl.cast(ax.dsl.div(one, root, output_dtype=ax.fp32), dtype=ax.bf16)
+    return ax.dsl.mul(x, inv, output_dtype=ax.bf16)
+
+
+def gdn_recurrent_step_host(q_unscaled, k, v, g, beta, state, q_scale, output_dtype):
+    """Exact FP32 recurrence of transformers' torch_recurrent_gated_delta_rule (fallback path):
+    q/k/v/beta are cast BF16->FP32, query scaling, decay, kv_mem, delta, state update and readout
+    all stay FP32; only the returned output is rounded to output_dtype (BF16)."""
+    DK, DV = state.shape[0], state.shape[1]
+    q_f = ax.dsl.mul(ax.dsl.cast(q_unscaled, dtype=ax.fp32), q_scale, output_dtype=ax.fp32)
+    k_f = ax.dsl.cast(k, dtype=ax.fp32)
+    v_f = ax.dsl.cast(v, dtype=ax.fp32)
+    beta_f = ax.dsl.cast(beta, dtype=ax.fp32)
+    state = ax.dsl.mul(ax.dsl.exp(g, output_dtype=ax.fp32), state, output_dtype=ax.fp32)
+    kv_mem = ax.dsl.sum(ax.dsl.mul(k_f.reshape(DK, 1), state, output_dtype=ax.fp32),
+                        dim=0, keepdim=True, output_dtype=ax.fp32)
+    delta = ax.dsl.mul(ax.dsl.sub(v_f.reshape(1, DV), kv_mem, output_dtype=ax.fp32),
+                       beta_f, output_dtype=ax.fp32)
+    state = ax.dsl.add(state, ax.dsl.mul(k_f.reshape(DK, 1), delta, output_dtype=ax.fp32),
+                       output_dtype=ax.fp32)
+    out = ax.dsl.sum(ax.dsl.mul(q_f.reshape(DK, 1), state, output_dtype=ax.fp32),
+                     dim=0, keepdim=True, output_dtype=ax.fp32)
+    return ax.dsl.cast(out, dtype=output_dtype), state
 
 # the layer weights read from the BF16 prefill banks: kind -> member -> bank name (without b<phase>_)
 BANK_OF = {
@@ -101,7 +169,7 @@ def mlp(c, x1, m, t):
     fs = slice(c * L.FC, (c + 1) * L.FC)
     h2 = rmsnorm(x1, ax.dsl.load(m["ln2"]).reshape(1, 1, H), eps=EPS)
     act = silu_mul(q.proj(h2, q.slice_w(m["w_gate"], rows=fs), t + "mlp_gate"),
-                   q.proj(h2, q.slice_w(m["w_up"], rows=fs), t + "mlp_up"), activation_output_dtype=ax.fp32,
+                   q.proj(h2, q.slice_w(m["w_up"], rows=fs), t + "mlp_up"), activation_output_dtype=ax.bf16,
                    output_dtype=ax.bf16)
     d = q.proj(act, q.slice_w(m["w_down"], cols=fs), t + "mlp_down", output_dtype=ax.fp32)
     return reduce_parts(c, x1, d, t + "m")
@@ -118,8 +186,8 @@ def gdn_layer(c, xt, m, state, cq, ck, cv_, t):
         part, r0 = ("w_gq", 0) if row0 < KD else ("w_gk", KD) if row0 < 2 * KD else ("w_gv", 2 * KD)
         w = q.slice_w(m[part], rows=slice(row0 - r0, row0 - r0 + n))
         pr = q.proj(h, w, f"{t}gdn_qkv{i}")
-        return stateful_runtime_causal_depthwise_conv1d_silu(pr, m["conv_w"][row0 : row0 + n], st[:, :, col0 : col0 + n],
-                                                             st[:, :, col0 : col0 + n], CONV, f"{t}gdn_conv{i}")
+        return conv_silu_host(pr, m["conv_w"][row0 : row0 + n], st[:, :, col0 : col0 + n],
+                              st[:, :, col0 : col0 + n], CONV, f"{t}gdn_conv{i}")
 
     qm = cv(c * KHC * DK, c * KHC * DK, KHC * DK, cq, 0).reshape(1, 1, KHC, DK)
     km = cv(KD + c * KHC * DK, c * KHC * DK, KHC * DK, ck, 1).reshape(1, 1, KHC, DK)
@@ -129,9 +197,9 @@ def gdn_layer(c, xt, m, state, cq, ck, cv_, t):
     b = q.proj(h, m["w_b"], t + "gdn_b")[:, :, vs]
     a = q.proj(h, m["w_a"], t + "gdn_a")[:, :, vs]
     q_scale = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=DK**-0.5)
-    qt = [ax.dsl.mul(l2norm_lastdim(qm[:, :, j : j + 1, :].reshape(1, DK)), q_scale, output_dtype=ax.bf16)
-          for j in range(KHC)]
-    kt = [l2norm_lastdim(km[:, :, j : j + 1, :].reshape(1, DK)) for j in range(KHC)]
+    # host applies l2norm in BF16, casts to FP32, then scales by 1/sqrt(DK) in FP32
+    qt = [l2norm_host(qm[:, :, j : j + 1, :].reshape(1, DK)) for j in range(KHC)]
+    kt = [l2norm_host(km[:, :, j : j + 1, :].reshape(1, DK)) for j in range(KHC)]
     a_log_t, dt_bias_t = ax.dsl.load(m["a_log"][vs]), ax.dsl.load(m["dt_bias"][vs])
     core = ax.dsl.create_tensor((1, 1, VC, DV), ax.bf16, name=t + "gdn_core")
     for hl in range(VC):
@@ -140,11 +208,12 @@ def gdn_layer(c, xt, m, state, cq, ck, cv_, t):
                            dt_bias_t[hl : hl + 1])
         vh = c * VC + hl
         st = ax.dsl.load(state[vh : vh + 1]).reshape(DK, DV)
-        o_h, st = gdn_recurrent_step(qt[j], kt[j], vm[:, :, hl : hl + 1, :].reshape(1, DV), g, beta, st, ax.bf16)
+        o_h, st = gdn_recurrent_step_host(qt[j], kt[j], vm[:, :, hl : hl + 1, :].reshape(1, DV), g, beta, st, q_scale, ax.bf16)
         ax.dsl.move(x=o_h.reshape(1, 1, 1, DV), r=core[:, :, hl : hl + 1, :])
         ax.dsl.store(x=st.reshape(1, DK, DV), r=state[vh : vh + 1])
-    normed = rmsnorm(core, ax.dsl.load(m["norm_w"]).reshape(1, 1, 1, DV), eps=EPS)
-    gated = silu_gate(normed, z, activation_output_dtype=ax.fp32, output_dtype=ax.bf16).reshape(1, 1, VC * DV)
+    normed = rmsnorm_gated(core, ax.dsl.load(m["norm_w"]).reshape(1, 1, 1, DV), eps=EPS)
+    gated = ax.dsl.mul(ax.dsl.cast(normed, dtype=ax.fp32), ax.dsl.silu(z, output_dtype=ax.fp32),
+                       output_dtype=ax.bf16).reshape(1, 1, VC * DV)
     wo = q.slice_w(m["w_out"], cols=slice(c * VC * DV, (c + 1) * VC * DV))
     o = q.proj(gated, wo, t + "gdn_out", output_dtype=ax.fp32)
     return mlp(c, reduce_parts(c, xt, o, t + "a"), m, t)
@@ -206,7 +275,7 @@ def attn_layer(c, xt, m, cs, pn, mask, kv, t):
     qa = qa.reshape(L.HQ, D)
     qa = ax.dsl.add(qa, ax.dsl.cast(zero, dtype=ax.bf16), output_dtype=ax.bf16)  # exact: + 0
     attention_split_qa(c, qa, kv, pn[1:2], mask, attn, t)
-    gated = (sigmoid_mul(attn, qg[:, :, D : 2 * D], activation_output_dtype=ax.fp32, output_dtype=ax.bf16) if q.GATE
+    gated = (sigmoid_mul(attn, qg[:, :, D : 2 * D], activation_output_dtype=ax.bf16, output_dtype=ax.bf16) if q.GATE
              else attn).reshape(1, 1, QH * D)
     wo = q.slice_w(m["w_o"], cols=slice(c * QH * D, (c + 1) * QH * D))
     o = q.proj(gated, wo, t + "attn_o", output_dtype=ax.fp32)
