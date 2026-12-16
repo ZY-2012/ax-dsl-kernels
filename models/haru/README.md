@@ -127,3 +127,28 @@ after touching it.
 `hf_text` is a small directory with the text `config.json` (from `cfg/`) and
 `model.safetensors` symlinked to the Haru checkpoint; `q35_step.Weights` was extended to accept
 the Haru `lm.` key prefix.
+
+## BF16 backbone (2026-12-15)
+
+The BF16 LM path replaces the MXFP8 body for traces where MXFP8 hidden error is amplified
+(see the GPTQ/MXFP8 experiments). It uses the BF16 prefill kernel (all weight banks are BF16,
+no MX scales; `w_pre` fused pre-projection bank) and a BF16 decode group (`src/q35_group_bf16.py`,
+weights read from the BF16 prefill banks via `k_b*` inputs, packs only norms + conv).
+
+Files: `src/q35_group_bf16.py`, `kernels_bf16/manifest.json`,
+`kernels_bf16/qwen35_4b_group16_gggagggagggaggga_bf16_kvc_c16384_npu4.layout`
+(axmodels are ignored by git; build outputs `qwen35_4b_prefill256_bf16_kvc_c16384_npu4.axmodel`
+and `qwen35_4b_group16_gggagggagggaggga_bf16_kvc_c16384_npu4.axmodel`, plus the MXFP8 lm_head).
+
+Build decode group:
+
+```sh
+cd models/haru/src
+MODEL=$PWD/../hf_text PYTHONPATH=$PWD KVL=cell BC=256 CORES=4 WFMT=bf16 DEC_SPLIT=1 \
+LMAX=16384 STEPS=1 G=16 FIRST=0 KPFX=qwen35_4b DUMP=/tmp/grp_bf16 \
+  python3 q35_group_bf16.py ../../kernels_bf16
+```
+
+The prefill is built with the patched sgl kernels (`w_pre`, BF16 MLP/attention scale-less paths)
+in `npu-codebase-cad`; the adapter uses `gdn_bank` BF16 banks and `GGML_AXERA_PREFILL_ONLY=1`
+for bring-up. The manifest is generated from the BF16 prefill/group IO with the MX8 head entry.
